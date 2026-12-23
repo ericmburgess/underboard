@@ -1,42 +1,49 @@
 // Underboard: silence the MacBook's built-in keyboard while a chosen external keyboard is attached.
 import AppKit
 import IOKit.hid
+import IOKit.hidsystem
 
 // The external keyboard to watch for.
 let externalVendorID = 0xCA04
 let externalProductID = 0x0004
 
-/// Blank (or restore) every key on the built-in keyboard, using macOS's own hidutil.
+/// Blank (or restore) every key on the built-in keyboard, the way `hidutil` does.
 /// The top row's brightness, media and volume functions are not in this range, so they keep working.
+/// Without the Input Monitoring permission macOS stores the mapping but does not apply it.
 func setBuiltInKeyboard(blanked: Bool) {
     let noEvent = 0x7_0000_0000
     let keys = Array(0x7_0000_0004...0x7_0000_00A4)  // letters, digits, F-keys, keypad
         + Array(0x7_0000_00E0...0x7_0000_00E7)       // modifiers
         + [0xFF_0000_0003]                           // fn / globe
     let mapping = (blanked ? keys : []).map {
-        "{\"HIDKeyboardModifierMappingSrc\":\($0),\"HIDKeyboardModifierMappingDst\":\(noEvent)}"
+        [kIOHIDKeyboardModifierMappingSrcKey: $0, kIOHIDKeyboardModifierMappingDstKey: noEvent]
     }
-    let hidutil = Process()
-    hidutil.executableURL = URL(fileURLWithPath: "/usr/bin/hidutil")
-    hidutil.arguments = [
-        "property", "--matching", #"{"Product":"Apple Internal Keyboard / Trackpad"}"#,
-        "--set", "{\"UserKeyMapping\":[\(mapping.joined(separator: ","))]}",
-    ]
-    hidutil.standardOutput = FileHandle.nullDevice
-    do {
-        try hidutil.run()
-        hidutil.waitUntilExit()
-        if hidutil.terminationStatus != 0 { NSLog("hidutil exited %d", hidutil.terminationStatus) }
-    } catch {
-        NSLog("could not run hidutil: %@", error.localizedDescription)
+    let client = IOHIDEventSystemClientCreateSimpleClient(kCFAllocatorDefault)
+    let services = IOHIDEventSystemClientCopyServices(client) as? [IOHIDServiceClient] ?? []
+    for service in services
+    where IOHIDServiceClientCopyProperty(service, kIOHIDProductKey as CFString) as? String
+        == "Apple Internal Keyboard / Trackpad" {
+        IOHIDServiceClientSetProperty(service, kIOHIDUserKeyUsageMapKey as CFString, mapping as CFArray)
     }
 }
 
+/// Matches the external keyboard in the device registry. Looking there needs no permission.
+func externalKeyboard() -> CFDictionary {
+    let match = IOServiceMatching(kIOHIDDeviceKey) as NSMutableDictionary
+    match[kIOHIDVendorIDKey] = externalVendorID
+    match[kIOHIDProductIDKey] = externalProductID
+    return match
+}
+
+func isExternalKeyboardAttached() -> Bool {
+    let service = IOServiceGetMatchingService(kIOMainPortDefault, externalKeyboard())
+    IOObjectRelease(service)
+    return service != 0
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    let hidManager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
     let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     let stateLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-    var attached = Set<IOHIDDevice>()  // one keyboard can appear as several HID devices
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem.button?.image = NSImage(systemSymbolName: "keyboard", accessibilityDescription: "Underboard")
@@ -50,26 +57,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         update()  // also clears a mapping left behind by a crash
 
-        // Watching for devices, without opening them, needs no Input Monitoring permission.
-        let match = [kIOHIDVendorIDKey: externalVendorID, kIOHIDProductIDKey: externalProductID]
-        IOHIDManagerSetDeviceMatching(hidManager, match as CFDictionary)
-        let me = Unmanaged.passUnretained(self).toOpaque()
-        IOHIDManagerRegisterDeviceMatchingCallback(hidManager, { context, _, _, device in
-            let app = Unmanaged<AppDelegate>.fromOpaque(context!).takeUnretainedValue()
-            app.attached.insert(device)
-            app.update()
-        }, me)
-        IOHIDManagerRegisterDeviceRemovalCallback(hidManager, { context, _, _, device in
-            let app = Unmanaged<AppDelegate>.fromOpaque(context!).takeUnretainedValue()
-            app.attached.remove(device)
-            app.update()
-        }, me)
-        IOHIDManagerScheduleWithRunLoop(hidManager, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
+        let port = IONotificationPortCreate(kIOMainPortDefault)
+        IONotificationPortSetDispatchQueue(port, .main)
+        for event in [kIOFirstMatchNotification, kIOTerminatedNotification] {
+            let changed: IOServiceMatchingCallback = { context, iterator in
+                Unmanaged<AppDelegate>.fromOpaque(context!).takeUnretainedValue().devicesChanged(iterator)
+            }
+            var iterator: io_iterator_t = 0
+            IOServiceAddMatchingNotification(
+                port, event, externalKeyboard(), changed, Unmanaged.passUnretained(self).toOpaque(), &iterator)
+            devicesChanged(iterator)
+        }
+    }
+
+    func devicesChanged(_ iterator: io_iterator_t) {
+        while case let device = IOIteratorNext(iterator), device != 0 { IOObjectRelease(device) }  // re-arms it
+        update()
     }
 
     func update() {
-        setBuiltInKeyboard(blanked: !attached.isEmpty)
-        stateLine.title = attached.isEmpty ? "Built-in keyboard: on" : "Built-in keyboard: off"
+        let attached = isExternalKeyboardAttached()
+        setBuiltInKeyboard(blanked: attached)
+        stateLine.title = attached ? "Built-in keyboard: off" : "Built-in keyboard: on"
     }
 
     @objc func hideIcon() {

@@ -2,6 +2,7 @@
 import AppKit
 import IOKit.hid
 import IOKit.hidsystem
+import ServiceManagement
 
 // The external keyboard to watch for.
 let externalVendorID = 0xCA04
@@ -41,7 +42,7 @@ func isExternalKeyboardAttached() -> Bool {
     return service != 0
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     let stateLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
 
@@ -50,6 +51,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let menu = NSMenu()
         menu.addItem(stateLine)
         menu.addItem(.separator())
+        menu.addItem(withTitle: "Start at Login", action: #selector(toggleLogin), keyEquivalent: "").target = self
         menu.addItem(withTitle: "Hide Icon", action: #selector(hideIcon), keyEquivalent: "").target = self
         menu.addItem(withTitle: "Quit Underboard", action: #selector(NSApplication.terminate), keyEquivalent: "")
         statusItem.menu = menu
@@ -79,6 +81,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let attached = isExternalKeyboardAttached()
         setBuiltInKeyboard(blanked: attached)
         stateLine.title = attached ? "Built-in keyboard: off" : "Built-in keyboard: on"
+    }
+
+    @objc func toggleLogin() {
+        let login = SMAppService.mainApp
+        do {
+            if login.status == .enabled { try login.unregister() } else { try login.register() }
+        } catch {
+            NSAlert(error: error).runModal()
+        }
+    }
+
+    // Runs each time the menu opens, so the checkmark also follows changes made in System Settings.
+    func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        if item.action == #selector(toggleLogin) {
+            item.state = SMAppService.mainApp.status == .enabled ? .on : .off
+        }
+        return true
     }
 
     @objc func hideIcon() {
